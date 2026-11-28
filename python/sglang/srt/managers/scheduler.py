@@ -2452,7 +2452,21 @@ class Scheduler(
                 self._dispatch_tokenized_mm_requests(recv_req, vmm_errors)
                 continue
 
-            output = self._request_dispatcher(recv_req)
+            prev_verdict = None
+            if (
+                get_parallel().pp_size > 1
+                and isinstance(recv_req, RpcReqInput)
+                and not self.pp_group.is_first_rank
+            ):
+                prev_verdict = self._pp_recv_verdict()
+                _, earlier = prev_verdict
+                output = (
+                    earlier
+                    if not earlier.success
+                    else self._request_dispatcher(recv_req)
+                )
+            else:
+                output = self._request_dispatcher(recv_req)
             if output is None:
                 output = self._rust_control_ack(recv_req)
             if output is not None:
@@ -2460,7 +2474,7 @@ class Scheduler(
                     output, (ReleaseMemoryOccupationReqOutput, RpcReqOutput)
                 ):
                     # Answered by the first stage once every stage has run it.
-                    self._pp_pass_verdict(output, recv_req)
+                    self._pp_pass_verdict(output, recv_req, prev_verdict=prev_verdict)
                 else:
                     self.send_control_output(output, recv_req)
 

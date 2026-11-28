@@ -167,6 +167,10 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
             patch(
                 "sglang.srt.managers.scheduler_components.weight_updater.control_request_barrier"
             ),
+            patch(
+                "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
+                side_effect=lambda obj: [obj],
+            ),
         ):
             return manager.update_weights_from_tensor(request)
 

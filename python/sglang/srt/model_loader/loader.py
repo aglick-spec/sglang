@@ -57,6 +57,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_server_args,
     get_spec,
+    is_control_broadcast_local,
 )
 from sglang.srt.utils import get_available_gpu_memory
 
@@ -3359,12 +3360,15 @@ class RemoteInstanceModelLoader(BaseModelLoader):
 
         start_get_weights_tic = time.time()
         with set_default_torch_dtype(model_config.dtype):
-            for _, tensor in model.named_parameters():
+            post_recv = getattr(model, "post_remote_instance_nccl_recv_tensor", None)
+            for name, tensor in model.named_parameters():
                 torch.distributed.broadcast(
                     tensor.data,
                     src=0,
                     group=client._model_update_group,
                 )
+                if post_recv is not None:
+                    post_recv(name, tensor.data)
             current_platform.synchronize()
 
             post_load_weights(model)
@@ -3464,18 +3468,89 @@ class RemoteModelLoader(BaseModelLoader):
         pass
 
     @staticmethod
+    def _shard_rank_from_key(key: str, keys_root: str) -> Optional[int]:
+        shard, _, _ = key.removeprefix(keys_root).partition("/")
+        if not shard.startswith("rank_"):
+            return None
+        suffix = shard.removeprefix("rank_")
+        return int(suffix) if suffix.isdigit() else None
+
+    @staticmethod
+    def _check_save_target_empty(client, model_name: str, rank: int) -> None:
+        parallel = get_parallel()
+        keys_root = f"{model_name}/keys/"
+        if is_control_broadcast_local():
+            if parallel.pp_rank == 0:
+                world_shards = parallel.tp_size * parallel.pp_size
+                own_prefixes = tuple(
+                    f"{keys_root}rank_{pp * parallel.tp_size + parallel.tp_rank}/"
+                    for pp in range(parallel.pp_size)
+                )
+                prefix = keys_root
+                existing_keys = sorted(
+                    key.removeprefix(keys_root)
+                    for key in client.list(keys_root)
+                    if key.startswith(own_prefixes)
+                    or (
+                        shard_rank := RemoteModelLoader._shard_rank_from_key(
+                            key, keys_root
+                        )
+                    )
+                    is None
+                    or shard_rank >= world_shards
+                )
+            else:
+                prefix = f"{keys_root}rank_{rank}/"
+                existing_keys = sorted(
+                    key.removeprefix(prefix) for key in client.list(prefix)
+                )
+        elif rank == 0:
+            prefix = keys_root
+            existing_keys = sorted(
+                key.removeprefix(prefix) for key in client.list(prefix)
+            )
+        else:
+            prefix = f"{keys_root}rank_{rank}/"
+            existing_keys = sorted(
+                key.removeprefix(prefix) for key in client.list(prefix)
+            )
+
+        if existing_keys:
+            shown = ", ".join(existing_keys[:8]) + (
+                ", ..." if len(existing_keys) > 8 else ""
+            )
+            raise ValueError(
+                f"Remote KV prefix '{prefix}' already contains "
+                f"{len(existing_keys)} key(s) ({shown}); "
+                "save to a fresh URL instead."
+            )
+
+    @staticmethod
+    def validate_save_target(url: str) -> None:
+        with create_remote_connector(url) as client:
+            assert get_connector_type(client) == ConnectorType.KV
+            RemoteModelLoader._check_save_target_empty(
+                client, parse_model_name(url), _checkpoint_shard_rank()
+            )
+
+    @staticmethod
     def save_model(
         model: torch.nn.Module,
         model_path: str,
         url: str,
+        *,
+        _skip_prefix_check: bool = False,
     ) -> None:
         with create_remote_connector(url) as client:
             assert get_connector_type(client) == ConnectorType.KV
             model_name = parse_model_name(url)
             rank = _checkpoint_shard_rank()
+            if not _skip_prefix_check:
+                RemoteModelLoader._check_save_target_empty(client, model_name, rank)
             state_dict = ShardedStateLoader._filter_subtensors(model.state_dict())
+            key_prefix = f"{model_name}/keys/rank_{rank}/"
             for key, tensor in state_dict.items():
-                r_key = f"{model_name}/keys/rank_{rank}/{key}"
+                r_key = f"{key_prefix}{key}"
                 client.set(r_key, tensor)
 
             for root, _, files in os.walk(model_path):

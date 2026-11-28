@@ -959,10 +959,17 @@ class SchedulerPPMixin:
             )
         return p2p_work
 
+    def _pp_recv_verdict(self: Scheduler):
+        return self._pp_recv_pyobj_from_prev_stage(tag=_VERDICT_TAG)
+
     def _pp_pass_verdict(
         self: Scheduler,
         output: Union[ReleaseMemoryOccupationReqOutput, RpcReqOutput],
         recv_req: Union[ReleaseMemoryOccupationReqInput, RpcReqInput],
+        *,
+        prev_verdict: Optional[
+            Tuple[bool, Union[ReleaseMemoryOccupationReqOutput, RpcReqOutput]]
+        ] = None,
     ) -> None:
         """Fold this stage's verdict into the earlier stages' and send it on."""
         if self.pp_group.is_first_rank:
@@ -974,8 +981,10 @@ class SchedulerPPMixin:
                 # which stalls if this stage waits on a later one.
                 self.send_control_output(output, recv_req)
         else:
-            first_stage_ok, earlier = self._pp_recv_pyobj_from_prev_stage(
-                tag=_VERDICT_TAG
+            first_stage_ok, earlier = (
+                prev_verdict
+                if prev_verdict is not None
+                else self._pp_recv_pyobj_from_prev_stage(tag=_VERDICT_TAG)
             )
             if not earlier.success:
                 output = earlier

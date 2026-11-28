@@ -67,6 +67,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     unwrap_local_serialized_tensors,
+    validate_direct_weight_update,
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
@@ -298,6 +299,28 @@ class SchedulerWeightUpdaterManager:
                 recv_req.serialized_named_tensors
             )
             runners = self._select_runners(recv_req.selector)
+            if recv_req.load_format == "direct":
+                local_errors = []
+                for role, runner in runners:
+                    error = validate_direct_weight_update(
+                        runner.weight_updater.get_model(), named_tensors
+                    )
+                    if error is not None:
+                        local_errors.append(f"{role}: {error}")
+                local_error = " | ".join(local_errors) or None
+                group_errors = [
+                    e
+                    for e in control_request_all_gather_object(local_error)
+                    if e is not None
+                ]
+                if group_errors:
+                    del named_tensors
+                    message = " | ".join(dict.fromkeys(group_errors))
+                    logger.error(message)
+                    control_request_barrier()
+                    return UpdateWeightsFromTensorReqOutput(
+                        success=False, message=message
+                    )
             # A PP stage hosting none of the selected runners must not open the handles.
             if runners and recv_req.load_format != "flattened_bucket":
                 named_tensors = unwrap_local_serialized_tensors(
@@ -636,18 +659,40 @@ class SchedulerWeightUpdaterManager:
             return CheckWeightsReqOutput(success=False, message=f"{e}")
 
     def save_remote_model(self, params):
-        if _is_later_dp_replica():
-            return
         url = params["url"]
-
-        self.tp_worker.model_runner.weight_exporter.save_remote_model(url)
-
+        draft_url = params.get("draft_url", None)
         if self.draft_worker is not None:
-            draft_url = params.get("draft_url", None)
             assert draft_url is not None, (
                 "draft_url must be provided when draft model is enabled"
             )
-            self.draft_worker.model_runner.weight_exporter.save_remote_model(draft_url)
+
+        skip = _is_later_dp_replica()
+        error = None
+        if not skip:
+            try:
+                self.tp_worker.model_runner.weight_exporter.validate_save_remote_model(
+                    url
+                )
+                if self.draft_worker is not None:
+                    self.draft_worker.model_runner.weight_exporter.validate_save_remote_model(
+                        draft_url
+                    )
+            except Exception as e:
+                error = str(e)
+
+        errors = [e for e in control_request_all_gather_object(error) if e is not None]
+        if errors:
+            raise ValueError("; ".join(dict.fromkeys(errors)))
+
+        if skip:
+            return
+        self.tp_worker.model_runner.weight_exporter.save_remote_model(
+            url, _skip_prefix_check=True
+        )
+        if self.draft_worker is not None:
+            self.draft_worker.model_runner.weight_exporter.save_remote_model(
+                draft_url, _skip_prefix_check=True
+            )
 
     def save_sharded_model(self, params):
         if _is_later_dp_replica():
